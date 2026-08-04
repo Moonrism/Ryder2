@@ -18,7 +18,7 @@ const TEAM = {
 };
 
 
-const STORAGE_KEY = "ryder-cup-pickleball-tournament-v1";
+const STORAGE_KEY = "yuko-cup-single-source-scoring-v6";
 
 function emptyTeams() {
   return {
@@ -27,28 +27,100 @@ function emptyTeams() {
   };
 }
 
-function migrateSavedMatchScoring(saved) {
+function normalizeResult(result) {
+  if (!result) return null;
+
+  const label = String(result.label || "");
+  const winner =
+    result.winner === "A" || result.winner === "B"
+      ? result.winner
+      : result.pointsA > result.pointsB
+        ? "A"
+        : result.pointsB > result.pointsA
+          ? "B"
+          : null;
+
+  const scoreline =
+    result.scoreline === "2-0" || result.scoreline === "2-1"
+      ? result.scoreline
+      : /2\s*[–—-]\s*0/.test(label)
+        ? "2-0"
+        : /2\s*[–—-]\s*1/.test(label)
+          ? "2-1"
+          : null;
+
+  return { ...result, winner, scoreline };
+}
+
+/*
+  Authoritative scoring rules
+
+  Gendered/mixed:
+    Normal 2-0 = 3 / 0
+    Normal 2-1 = 2 / 1
+    Winning team's clutch 2-0 = 6 / 0
+    Winning team's clutch 2-1 = 4 / 2
+
+  Dreambreaker:
+    Winner = 3
+    Loser = 1
+*/
+function calculateMatchPoints(match, rawResult) {
+  const result = normalizeResult(rawResult);
+  if (!result?.winner) return { pointsA: 0, pointsB: 0 };
+
+  if (match.type === "DB") {
+    return result.winner === "A"
+      ? { pointsA: 3, pointsB: 1 }
+      : { pointsA: 1, pointsB: 3 };
+  }
+
+  if (!result.scoreline) return { pointsA: 0, pointsB: 0 };
+
+  const winningTeamSelectedClutch =
+    (result.winner === "A" && match.clutchA) ||
+    (result.winner === "B" && match.clutchB);
+
+  if (result.winner === "A") {
+    if (result.scoreline === "2-0") {
+      return winningTeamSelectedClutch
+        ? { pointsA: 6, pointsB: 0 }
+        : { pointsA: 3, pointsB: 0 };
+    }
+
+    return winningTeamSelectedClutch
+      ? { pointsA: 4, pointsB: 2 }
+      : { pointsA: 2, pointsB: 1 };
+  }
+
+  if (result.scoreline === "2-0") {
+    return winningTeamSelectedClutch
+      ? { pointsA: 0, pointsB: 6 }
+      : { pointsA: 0, pointsB: 3 };
+  }
+
+  return winningTeamSelectedClutch
+    ? { pointsA: 2, pointsB: 4 }
+    : { pointsA: 1, pointsB: 2 };
+}
+
+function normalizeSavedTournament(saved) {
   if (!saved?.roundsState) return saved;
 
   const roundsState = Object.fromEntries(
     Object.entries(saved.roundsState).map(([roundId, round]) => {
       const matches = (round.matches || []).map((match) => {
-        if (!match.result || match.type === "DB") return match;
-
-        const result = { ...match.result };
-
-        // Under the corrected scoring rules, the losing team always earns 1 point.
-        if (result.pointsA === 3 && result.pointsB === 0) result.pointsB = 1;
-        if (result.pointsB === 3 && result.pointsA === 0) result.pointsA = 1;
-
-        const aWon = result.pointsA > result.pointsB;
-        const bWon = result.pointsB > result.pointsA;
+        // Keep only match facts. Stored point totals are deliberately discarded
+        // because points are always derived from result + clutch selections.
+        const {
+          pointsA: _discardedPointsA,
+          pointsB: _discardedPointsB,
+          ...matchFacts
+        } = match;
 
         return {
-          ...match,
-          result,
-          pointsA: result.pointsA + (match.clutchA && aWon ? 1 : 0),
-          pointsB: result.pointsB + (match.clutchB && bWon ? 1 : 0),
+          ...matchFacts,
+          result: normalizeResult(match.result),
         };
       });
 
@@ -56,7 +128,11 @@ function migrateSavedMatchScoring(saved) {
     })
   );
 
-  return { ...saved, version: 2, roundsState };
+  return {
+    ...saved,
+    scoringVersion: "single-source-v6",
+    roundsState,
+  };
 }
 
 function loadSavedTournament() {
@@ -65,7 +141,7 @@ function loadSavedTournament() {
     if (!raw) return null;
     const saved = JSON.parse(raw);
     if (!saved || typeof saved !== "object") return null;
-    return migrateSavedMatchScoring(saved);
+    return normalizeSavedTournament(saved);
   } catch (error) {
     console.warn("Could not restore saved tournament:", error);
     return null;
@@ -508,6 +584,7 @@ function MatchCard({
   const isBClutch = selectedClutchBId === match.id;
   const canChooseA = clutchEditSide === "A";
   const canChooseB = clutchEditSide === "B";
+  const displayedPoints = calculateMatchPoints(match, match.result);
 
   return (
     <div
@@ -591,30 +668,33 @@ function MatchCard({
           <p className="text-sm min-w-0 truncate">
             <span style={{ fontFamily: MONO_FONT }}>{match.result.label}</span>
             <span className="text-white/35"> · </span>
-            <span style={{ color: TEAM.A.bg }}>{teams.A.name} +{match.pointsA}</span>
+            <span style={{ color: TEAM.A.bg }}>{teams.A.name} +{displayedPoints.pointsA}</span>
             <span className="text-white/35"> / </span>
-            <span style={{ color: TEAM.B.bg }}>{teams.B.name} +{match.pointsB}</span>
+            <span style={{ color: TEAM.B.bg }}>{teams.B.name} +{displayedPoints.pointsB}</span>
           </p>
           <button onClick={() => onResult(match.id, null)} className="text-xs underline text-white/50 shrink-0">Change result</button>
         </div>
       ) : isDB ? (
         <div className="px-4 py-3 grid grid-cols-2 gap-2 bg-[#0D1218]">
-          <button onClick={() => onResult(match.id, { label: `${teams.A.name} win`, pointsA: 3, pointsB: 1 })}
+          <button onClick={() => onResult(match.id, { label: `${teams.A.name} win`, winner: "A" })}
             className="text-sm py-2.5 rounded-lg text-white font-medium" style={{ backgroundColor: TEAM.A.bg }}>{teams.A.name} wins</button>
-          <button onClick={() => onResult(match.id, { label: `${teams.B.name} win`, pointsA: 1, pointsB: 3 })}
+          <button onClick={() => onResult(match.id, { label: `${teams.B.name} win`, winner: "B" })}
             className="text-sm py-2.5 rounded-lg text-white font-medium" style={{ backgroundColor: TEAM.B.bg }}>{teams.B.name} wins</button>
         </div>
       ) : (
         <div className="px-4 py-3 bg-[#0D1218]">
-          <p className="text-[10px] uppercase tracking-[0.15em] text-white/35 mb-2">Record game result</p>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <p className="text-[10px] uppercase tracking-[0.15em] text-white/35">Record game result</p>
+            <p className="text-[10px] text-white/35">Normal: 3–0 or 2–1 · Clutch: 6–0 or 4–2</p>
+          </div>
           <div className="grid grid-cols-2 gap-2">
-            <button onClick={() => onResult(match.id, { label: `${teams.A.name} 2–0`, pointsA: 3, pointsB: 1 })}
+            <button onClick={() => onResult(match.id, { label: `${teams.A.name} 2–0`, winner: "A", scoreline: "2-0" })}
               className="text-sm py-2.5 rounded-lg text-white font-medium" style={{ backgroundColor: TEAM.A.bg }}>{teams.A.name} wins 2–0</button>
-            <button onClick={() => onResult(match.id, { label: `${teams.B.name} 2–0`, pointsA: 1, pointsB: 3 })}
+            <button onClick={() => onResult(match.id, { label: `${teams.B.name} 2–0`, winner: "B", scoreline: "2-0" })}
               className="text-sm py-2.5 rounded-lg text-white font-medium" style={{ backgroundColor: TEAM.B.bg }}>{teams.B.name} wins 2–0</button>
-            <button onClick={() => onResult(match.id, { label: `${teams.A.name} 2–1`, pointsA: 2, pointsB: 1 })}
+            <button onClick={() => onResult(match.id, { label: `${teams.A.name} 2–1`, winner: "A", scoreline: "2-1" })}
               className="text-sm py-2.5 rounded-lg border font-medium" style={{ borderColor: TEAM.A.bg, color: TEAM.A.bg }}>{teams.A.name} wins 2–1</button>
-            <button onClick={() => onResult(match.id, { label: `${teams.B.name} 2–1`, pointsA: 1, pointsB: 2 })}
+            <button onClick={() => onResult(match.id, { label: `${teams.B.name} 2–1`, winner: "B", scoreline: "2-1" })}
               className="text-sm py-2.5 rounded-lg border font-medium" style={{ borderColor: TEAM.B.bg, color: TEAM.B.bg }}>{teams.B.name} wins 2–1</button>
           </div>
         </div>
@@ -824,7 +904,7 @@ function RoundPanel({ meta, roundState, teams, players, updateRound }) {
         const oppPair = opposed[g][i];
         const teamAIds = discloserKey === "A" ? pair : oppPair;
         const teamBIds = discloserKey === "A" ? oppPair : pair;
-        matches.push({ id: uid("m"), type: g, court: court++, teamAIds, teamBIds, result: null, pointsA: 0, pointsB: 0, clutchA: false, clutchB: false });
+        matches.push({ id: uid("m"), type: g, court: court++, teamAIds, teamBIds, result: null, clutchA: false, clutchB: false });
       });
     });
     return matches;
@@ -835,7 +915,7 @@ function RoundPanel({ meta, roundState, teams, players, updateRound }) {
       const oppPair = opposed.MX[i];
       const teamAIds = discloserKey === "A" ? pair : oppPair;
       const teamBIds = discloserKey === "A" ? oppPair : pair;
-      return { id: uid("m"), type: "MX", court: i + 1, teamAIds, teamBIds, result: null, pointsA: 0, pointsB: 0, clutchA: false, clutchB: false };
+      return { id: uid("m"), type: "MX", court: i + 1, teamAIds, teamBIds, result: null, clutchA: false, clutchB: false };
     });
   }
 
@@ -852,36 +932,34 @@ function RoundPanel({ meta, roundState, teams, players, updateRound }) {
       const i = seenByType[m.type] || 0;
       seenByType[m.type] = i + 1;
       const old = oldByType[m.type] && oldByType[m.type][i];
-      if (old && old.result) return { ...m, id: old.id, result: old.result, pointsA: old.pointsA, pointsB: old.pointsB, clutchA: !!old.clutchA, clutchB: !!old.clutchB };
+      if (old && old.result) {
+        return {
+          ...m,
+          id: old.id,
+          result: normalizeResult(old.result),
+          clutchA: !!old.clutchA,
+          clutchB: !!old.clutchB,
+        };
+      }
       return m;
     });
   }
 
-  function pointsWithClutch(match, result) {
-    if (!result) return { pointsA: 0, pointsB: 0 };
-    const aWon = result.pointsA > result.pointsB;
-    const bWon = result.pointsB > result.pointsA;
-    return {
-      pointsA: result.pointsA + (match.clutchA && aWon ? 1 : 0),
-      pointsB: result.pointsB + (match.clutchB && bWon ? 1 : 0),
-    };
-  }
-
   function handleResult(matchId, result) {
-    const matches = roundState.matches.map((m) => {
-      if (m.id !== matchId) return m;
-      const points = pointsWithClutch(m, result);
-      return { ...m, result, ...points };
-    });
+    const matches = roundState.matches.map((match) =>
+      match.id === matchId
+        ? { ...match, result: normalizeResult(result) }
+        : match
+    );
     updateRound({ ...roundState, matches });
   }
 
   function handleClutch(matchId, side) {
     const field = side === "A" ? "clutchA" : "clutchB";
-    const matches = roundState.matches.map((m) => {
-      const next = { ...m, [field]: m.id === matchId };
-      return { ...next, ...pointsWithClutch(next, next.result) };
-    });
+    const matches = roundState.matches.map((match) => ({
+      ...match,
+      [field]: match.id === matchId,
+    }));
     updateRound({ ...roundState, matches });
     setClutchEditSide(null);
   }
@@ -905,7 +983,7 @@ function RoundPanel({ meta, roundState, teams, players, updateRound }) {
         <div className="flex items-center justify-between gap-3 mb-3">
           <div>
             <p className="text-[10px] uppercase tracking-[0.16em] text-white/40">Clutch match</p>
-            <p className="text-xs text-white/50 mt-1">Each team selects one match. A win earns one additional point.</p>
+            <p className="text-xs text-white/50 mt-1">Each team selects one match. If that team wins, clutch scoring applies: 2–0 awards 6–0 and 2–1 awards 4–2.</p>
           </div>
           {clutchEditSide && (
             <button onClick={() => setClutchEditSide(null)} className="text-xs px-3 py-1.5 rounded-lg border border-white/15 text-white/60">Cancel</button>
@@ -959,9 +1037,7 @@ function RoundPanel({ meta, roundState, teams, players, updateRound }) {
           court: i + 1,
           teamAIds,
           teamBIds,
-          result: existing?.result || null,
-          pointsA: existing?.pointsA || 0,
-          pointsB: existing?.pointsB || 0,
+          result: normalizeResult(existing?.result || null),
           clutchA: false,
           clutchB: false,
         };
@@ -1194,10 +1270,13 @@ function RoundPanel({ meta, roundState, teams, players, updateRound }) {
 ----------------------------------------------------------------*/
 function Scoreboard({ teams, roundsState }) {
   let totalA = 0, totalB = 0;
-  Object.values(roundsState).forEach((r) => r.matches.forEach((m) => {
-    totalA += m.pointsA;
-    totalB += m.pointsB;
-  }));
+  Object.values(roundsState).forEach((round) =>
+    round.matches.forEach((match) => {
+      const points = calculateMatchPoints(match, match.result);
+      totalA += points.pointsA;
+      totalB += points.pointsB;
+    })
+  );
 
   return (
     <section
@@ -1519,7 +1598,13 @@ export default function App() {
                 <p style={{ fontFamily: DISPLAY_FONT }} className="text-2xl tracking-wide">
                   {(() => {
                     let a = 0, b = 0;
-                    Object.values(roundsState).forEach((r) => r.matches.forEach((m) => { a += m.pointsA; b += m.pointsB; }));
+                    Object.values(roundsState).forEach((round) =>
+                      round.matches.forEach((match) => {
+                        const points = calculateMatchPoints(match, match.result);
+                        a += points.pointsA;
+                        b += points.pointsB;
+                      })
+                    );
                     if (a === b) return "IT'S A TIE";
                     return a > b ? `${teams.A.name.toUpperCase()} WINS THE CUP` : `${teams.B.name.toUpperCase()} WINS THE CUP`;
                   })()}
